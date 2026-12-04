@@ -1,0 +1,33 @@
+pub const LOG_FILE: &str = "/sdcard/QuickCharge_manager.log";
+pub const LOG_MAX_LINES: usize = 80;
+pub const LOG_INTERVAL_SECS: u64 = 60;
+
+// Temp limit JEITA (°C)
+pub const TEMP_TOO_COLD: i64 = 15;
+pub const TEMP_SAFE_MIN: i64 = 38;
+pub const TEMP_SAFE_WARM: i64 = 42;
+pub const TEMP_SAFE_MAX: i64 = 45;
+
+// Temp limit Batt / FCC (uA)
+pub const FCC_BOOST: i64 = 6_000_000;
+pub const FCC_FAST: i64 = 4_800_000;
+pub const FCC_WARM: i64 = 3_500_000;
+pub const FCC_RESTRICT: i64 = 1_800_000;
+pub const FCC_TRICKLE: i64 = 2_000_000;
+
+// Safe limit ramp-up USB A-to-C (QC)
+pub const QC_MAX_ICL: i64 = 2_800_000;
+pub const QC_STEP_ICL: i64 = 150_000;
+pub const QC_VBUS_DROP_UV: i64 = 400_000;
+
+pub const SOC_SLOW_LIMIT: i64 = 80;
+
+// Path sysfs
+pub const USB_PSY: &str = "/sys/class/power_supply/usb";
+pub const BAT_PSY: &str = "/sys/class/power_supply/battery";
+
+pub const FCC_NODES: &[&str] = &[
+    "/sys/class/power_supply/battery/constant_charge_current_max",
+    "/sys/class/power_supply/main/constant_charge_current_max",
+    "/sys/class/qcom-battery/restricted_current",
+];
