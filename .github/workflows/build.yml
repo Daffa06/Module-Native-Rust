@@ -1,17 +1,90 @@
-name: Build QuickCharge Module
+name: Build All Rust Modules
 
 on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      module_dir:
+        description: "Nama folder module (kosongkan untuk build semua)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  discover:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+    steps:
+      - name: Checkout repository (dengan riwayat git)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Deteksi folder module yang berubah
+        id: find
+        run: |
+          all_modules() {
+            find . -maxdepth 2 -name "Cargo.toml" -printf '%h\n' \
+              | sed 's|^\./||' \
+              | while IFS= read -r d; do
+                  if [ -f "$d/module/module.prop" ]; then
+                    printf '%s\n' "$d"
+                  fi
+                done
+          }
+
+          EVENT="${{ github.event_name }}"
+          INPUT_DIR="${{ github.event.inputs.module_dir }}"
+          REF="${{ github.ref }}"
+          BEFORE="${{ github.event.before }}"
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [ -n "$INPUT_DIR" ]; then
+            DIRS="$INPUT_DIR"
+          elif [ "$EVENT" = "workflow_dispatch" ] || [[ "$REF" == refs/tags/v* ]]; then
+            DIRS=$(all_modules)
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = "$ZERO_SHA" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            DIRS=$(all_modules)
+          else
+            CHANGED=$(git -c core.quotepath=false diff --name-only "$BEFORE" "$GITHUB_SHA")
+            echo "File berubah:"
+            echo "$CHANGED"
+
+            if printf '%s\n' "$CHANGED" | grep -qE '^(\.cargo/|\.github/workflows/build\.yml)'; then
+              echo "Config global berubah -> build semua module"
+              DIRS=$(all_modules)
+            else
+              DIRS=$(printf '%s\n' "$CHANGED" \
+                | awk -F/ 'NF>1 {print $1}' \
+                | sort -u \
+                | while IFS= read -r d; do
+                    if [ -f "$d/Cargo.toml" ] && [ -f "$d/module/module.prop" ]; then
+                      printf '%s\n' "$d"
+                    fi
+                  done)
+            fi
+          fi
+
+          MATRIX=$(printf '%s\n' "$DIRS" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "Module yang akan di-build: $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJson(needs.discover.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
 
     steps:
       - name: Checkout repository
@@ -22,35 +95,38 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
 
-      - name: Build binary qc_daemon
+      - name: Build binary ARM64
         run: cargo build --release --target aarch64-unknown-linux-musl
 
-      - name: Verifikasi binary ELF ARM64
+      - name: Bungkus jadi ZIP module
         run: |
-          file target/aarch64-unknown-linux-musl/release/qc_daemon
-          ls -lh target/aarch64-unknown-linux-musl/release/qc_daemon
+          BIN_NAME=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].targets[] | select(.kind | index("bin")) | .name' | head -n 1)
+          MOD_ID=$(grep -m1 '^id=' module/module.prop | cut -d= -f2 | tr -d '\r' | tr ' /' '__')
+          MOD_VER=$(grep -m1 '^versionCode=' module/module.prop | cut -d= -f2 | tr -d '\r' | tr -cd '0-9A-Za-z._-')
+          ZIP_NAME="${MOD_ID}-v${MOD_VER}-arm64.zip"
 
-      - name: Bungkus jadi ZIP module FolkPatch
-        run: |
           mkdir -p module/bin
-          cp target/aarch64-unknown-linux-musl/release/qc_daemon module/bin/qc_daemon
+          cp "target/aarch64-unknown-linux-musl/release/${BIN_NAME}" "module/bin/${BIN_NAME}"
 
-          # Pastikan format line-ending LF (biar tidak error di shell Android)
-          sed -i 's/\r$//' module/module.prop module/customize.sh module/service.sh
-          chmod 755 module/bin/qc_daemon module/customize.sh module/service.sh
+          file "module/bin/${BIN_NAME}"
+          find module -maxdepth 2 -type f \( -name "*.sh" -o -name "module.prop" \) -exec sed -i 's/\r$//' {} +
+          find module -maxdepth 2 -type f -name "*.sh" -exec chmod 755 {} +
+          chmod 755 "module/bin/${BIN_NAME}"
 
-          # Zip dari dalam folder module/ agar module.prop berada di root ZIP
-          cd module
-          zip -r9 ../QuickChargeNero-v3-arm64.zip .
+          (cd module && zip -r9 "../${ZIP_NAME}" .)
+
+          echo "ARTIFACT_NAME=${MOD_ID}-v${MOD_VER}-arm64" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
 
       - name: Upload Artifact ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: QuickChargeNero-v3-arm64
-          path: QuickChargeNero-v3-arm64.zip
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ matrix.dir }}/${{ env.ZIP_NAME }}
 
-      - name: Buat GitHub Release otomatis (khusus push tag v*)
+      - name: Upload ke GitHub Release (khusus tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: QuickChargeNero-v3-arm64.zip
+          files: ${{ matrix.dir }}/${{ env.ZIP_NAME }}
+          
