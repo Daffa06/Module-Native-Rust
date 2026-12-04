@@ -3,7 +3,6 @@ name: Build All Rust Modules
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
   workflow_dispatch:
     inputs:
       module_dir:
@@ -40,13 +39,12 @@ jobs:
 
           EVENT="${{ github.event_name }}"
           INPUT_DIR="${{ github.event.inputs.module_dir }}"
-          REF="${{ github.ref }}"
           BEFORE="${{ github.event.before }}"
           ZERO_SHA="0000000000000000000000000000000000000000"
 
           if [ -n "$INPUT_DIR" ]; then
             DIRS="$INPUT_DIR"
-          elif [ "$EVENT" = "workflow_dispatch" ] || [[ "$REF" == refs/tags/v* ]]; then
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
             DIRS=$(all_modules)
           elif [ -z "$BEFORE" ] || [ "$BEFORE" = "$ZERO_SHA" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             DIRS=$(all_modules)
@@ -102,8 +100,10 @@ jobs:
         run: |
           BIN_NAME=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].targets[] | select(.kind | index("bin")) | .name' | head -n 1)
           MOD_ID=$(grep -m1 '^id=' module/module.prop | cut -d= -f2 | tr -d '\r' | tr ' /' '__')
+          MOD_NAME=$(grep -m1 '^name=' module/module.prop | cut -d= -f2- | tr -d '\r')
           MOD_VER=$(grep -m1 '^versionCode=' module/module.prop | cut -d= -f2 | tr -d '\r' | tr -cd '0-9A-Za-z._-')
-          ZIP_NAME="${MOD_ID}-v${MOD_VER}-arm64.zip"
+          TAG_NAME="${MOD_ID}-v${MOD_VER}"
+          ZIP_NAME="${TAG_NAME}-arm64.zip"
 
           mkdir -p module/bin
           cp "target/aarch64-unknown-linux-musl/release/${BIN_NAME}" "module/bin/${BIN_NAME}"
@@ -115,18 +115,24 @@ jobs:
 
           (cd module && zip -r9 "../${ZIP_NAME}" .)
 
-          echo "ARTIFACT_NAME=${MOD_ID}-v${MOD_VER}-arm64" >> "$GITHUB_ENV"
-          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          {
+            echo "ARTIFACT_NAME=${TAG_NAME}-arm64"
+            echo "TAG_NAME=${TAG_NAME}"
+            echo "MOD_NAME=${MOD_NAME}"
+            echo "MOD_VER=${MOD_VER}"
+            echo "ZIP_NAME=${ZIP_NAME}"
+          } >> "$GITHUB_ENV"
 
-      - name: Upload Artifact ZIP
+      - name: Upload Artifact (tanpa dobel ZIP)
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ matrix.dir }}/${{ env.ZIP_NAME }}
+          path: ${{ matrix.dir }}/module
 
-      - name: Upload ke GitHub Release (khusus tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish ke GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: "${{ env.MOD_NAME }} (v${{ env.MOD_VER }})"
+          body: "Automated ARM64 native Rust build untuk **${{ matrix.dir }}** (`${{ github.sha }}`)."
           files: ${{ matrix.dir }}/${{ env.ZIP_NAME }}
-          
