@@ -49,13 +49,17 @@ REPLACE=""
 #     for all directories in <directory> (including itself), it will call:
 #        set_perm dir owner group dirpermission context
  
-  ui_print "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
-  ui_print " "
-  ui_print "   【QuickCharge by NeroNotVergil v2⚡】"
-  ui_print " "
-  ui_print "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
-  ui_print "         ⚡33W Max Adaptive / 46°C⚡"
-  ui_print "        QuickCharge v2 by NeroNotVergil"
+ui_print "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
+ui_print " "
+ui_print "   【QuickCharge by NeroNotVergil v3⚡】"
+ui_print " "
+ui_print "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
+ui_print "   ⚡Dynamic PD/PPS & QC (Native Rust)⚡"
+ui_print "      QuickCharge v3 by NeroNotVergil"
+
+if [ "$ARCH" != "arm64" ]; then
+  abort "! Module ini hanya mendukung arsitektur ARM64 (detected: $ARCH)"
+fi
 
 # Only some special files require specific permissions
 # The default permissions should be good enough for most cases
@@ -63,3 +67,5 @@ REPLACE=""
 # set_perm  $MODPATH/system/bin/app_process32   0     2000    0755      u:object_r:zygote_exec:s0
 # set_perm  $MODPATH/system/bin/dex2oat         0     2000    0755      u:object_r:dex2oat_exec:s0
 # set_perm  $MODPATH/system/lib/libart.so       0     0       0644
+set_perm "$MODPATH/bin/qc_daemon" 0 0 0755
+set_perm "$MODPATH/service.sh" 0 0 0755
