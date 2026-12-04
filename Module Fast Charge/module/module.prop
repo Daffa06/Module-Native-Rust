@@ -1,6 +1,6 @@
 id=QuickCharge
 name=QuickChargeNero⚡
-version=v2 33W Max Adaptive/46°C⚡
-versionCode=2
+version=v3 Dynamic Native Rust⚡
+versionCode=3
 author=Nero
-description=QuickCharge⚡ by NeroNotVergil
+description=QuickCharge⚡ Dynamic PD/PPS & QC by NeroNotVergil
