@@ -142,6 +142,6 @@ jobs:
           body: |
             Automated ARM64 native Rust build untuk **${{ matrix.dir }}** (`${{ env.SHORT_SHA }}`).
 
-            **Perubahan:**
+            **Update Last Commit:**
             ${{ env.COMMIT_MSG }}
           files: ${{ matrix.dir }}/${{ env.ZIP_NAME }}

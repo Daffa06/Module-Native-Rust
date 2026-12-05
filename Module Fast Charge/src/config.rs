@@ -4,15 +4,20 @@ pub const LOG_INTERVAL_SECS: u64 = 60;
 
 // Temp limit JEITA (°C)
 pub const TEMP_TOO_COLD: i64 = 15;
-pub const TEMP_SAFE_MIN: i64 = 38;
-pub const TEMP_SAFE_WARM: i64 = 42;
-pub const TEMP_SAFE_MAX: i64 = 45;
+pub const TEMP_BOOST_MAX: i64 = 39;
+pub const TEMP_FAST_MAX: i64 = 41;
+pub const TEMP_BALANCED_MAX: i64 = 42;
+pub const TEMP_WARM_MAX: i64 = 43;
+pub const TEMP_OVERHEAT: i64 = 46;
+pub const TEMP_RECOVER: i64 = 43;
 
 // Temp limit Batt / FCC (uA)
 pub const FCC_BOOST: i64 = 6_000_000;
 pub const FCC_FAST: i64 = 4_800_000;
-pub const FCC_WARM: i64 = 3_500_000;
-pub const FCC_RESTRICT: i64 = 1_800_000;
+pub const FCC_BALANCED: i64 = 3_800_000;
+pub const FCC_WARM: i64 = 3_000_000;
+pub const FCC_HOT_TAPER: i64 = 2_200_000;
+pub const FCC_RESTRICT: i64 = 1_500_000;
 pub const FCC_TRICKLE: i64 = 2_000_000;
 
 // Safe limit ramp-up USB A-to-C (QC)

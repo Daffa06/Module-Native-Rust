@@ -183,30 +183,37 @@ pub fn update_charging(session: &Session, overheat_cnt: &mut u32) -> Option<Stri
     let v_usb_mv = (if v_usb < 4_500_000 { 5_000_000 } else { v_usb }) / 1000;
     let v_bat_mv = (if v_bat < 3_200_000 { 4_000_000 } else { v_bat }) / 1000;
 
-    let (mut zone, mut thermal_fcc) = match temp {
-        t if t >= TEMP_SAFE_MAX => {
-            *overheat_cnt += 1;
-            if *overheat_cnt >= 5 {
-                log_event(&format!(
-                    "EMERGENCY: Temp {t}C! Throttling FCC to {}mA.",
-                    FCC_RESTRICT / 1000
-                ));
-                *overheat_cnt = 0;
-            }
-            ("OVERHEAT", FCC_RESTRICT)
+    let (mut zone, mut thermal_fcc) = if temp >= TEMP_OVERHEAT {
+        if *overheat_cnt == 0 {
+            log_event(&format!(
+                "OVERHEAT: Temp {temp}C! Cooldown to {}mA until <={TEMP_RECOVER}C.",
+                FCC_RESTRICT / 1000
+            ));
         }
-        t => {
+        *overheat_cnt = 1;
+        ("OVERHEAT", FCC_RESTRICT)
+    } else if *overheat_cnt > 0 {
+        if temp <= TEMP_RECOVER {
             *overheat_cnt = 0;
-            if t < TEMP_TOO_COLD {
-                ("TOO_COLD", FCC_RESTRICT)
-            } else if t < TEMP_SAFE_MIN {
-                ("BOOST", FCC_BOOST)
-            } else if t < TEMP_SAFE_WARM {
-                ("FAST", FCC_FAST)
-            } else {
-                ("WARM", FCC_WARM)
-            }
+            log_event(&format!(
+                "COOLDOWN done (Temp {temp}C), back to normal phase."
+            ));
+            ("WARM", FCC_WARM)
+        } else {
+            ("COOLDOWN", FCC_RESTRICT)
         }
+    } else if temp < TEMP_TOO_COLD {
+        ("TOO_COLD", FCC_RESTRICT)
+    } else if temp <= TEMP_BOOST_MAX {
+        ("BOOST", FCC_BOOST)
+    } else if temp <= TEMP_FAST_MAX {
+        ("FAST", FCC_FAST)
+    } else if temp <= TEMP_BALANCED_MAX {
+        ("BALANCED", FCC_BALANCED)
+    } else if temp <= TEMP_WARM_MAX {
+        ("WARM", FCC_WARM)
+    } else {
+        ("HOT_TAPER", FCC_HOT_TAPER)
     };
 
     if soc >= SOC_SLOW_LIMIT && thermal_fcc > FCC_TRICKLE {
