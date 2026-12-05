@@ -102,7 +102,8 @@ jobs:
           MOD_ID=$(grep -m1 '^id=' module/module.prop | cut -d= -f2 | tr -d '\r' | tr ' /' '__')
           MOD_NAME=$(grep -m1 '^name=' module/module.prop | cut -d= -f2- | tr -d '\r')
           MOD_VER=$(grep -m1 '^versionCode=' module/module.prop | cut -d= -f2 | tr -d '\r' | tr -cd '0-9A-Za-z._-')
-          TAG_NAME="${MOD_ID}-v${MOD_VER}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          TAG_NAME="${MOD_ID}-v${MOD_VER}-b${GITHUB_RUN_NUMBER}"
           ZIP_NAME="${TAG_NAME}-arm64.zip"
 
           mkdir -p module/bin
@@ -120,7 +121,11 @@ jobs:
             echo "TAG_NAME=${TAG_NAME}"
             echo "MOD_NAME=${MOD_NAME}"
             echo "MOD_VER=${MOD_VER}"
+            echo "SHORT_SHA=${SHORT_SHA}"
             echo "ZIP_NAME=${ZIP_NAME}"
+            echo "COMMIT_MSG<<EOF_MSG"
+            git log -1 --pretty=%B
+            echo "EOF_MSG"
           } >> "$GITHUB_ENV"
 
       - name: Upload Artifact (tanpa dobel ZIP)
@@ -133,6 +138,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}
-          name: "${{ env.MOD_NAME }} (v${{ env.MOD_VER }})"
-          body: "Automated ARM64 native Rust build untuk **${{ matrix.dir }}** (`${{ github.sha }}`)."
+          name: "${{ env.MOD_NAME }} (v${{ env.MOD_VER }} #${{ github.run_number }})"
+          body: |
+            Automated ARM64 native Rust build untuk **${{ matrix.dir }}** (`${{ env.SHORT_SHA }}`).
+
+            **Perubahan:**
+            ${{ env.COMMIT_MSG }}
           files: ${{ matrix.dir }}/${{ env.ZIP_NAME }}
