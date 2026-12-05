@@ -12,13 +12,20 @@ pub const TEMP_OVERHEAT: i64 = 46;
 pub const TEMP_RECOVER: i64 = 43;
 
 // Temp limit Batt / FCC (uA)
-pub const FCC_BOOST: i64 = 6_000_000;
+pub const FCC_BOOST: i64 = 5_500_000;
 pub const FCC_FAST: i64 = 4_800_000;
 pub const FCC_BALANCED: i64 = 3_800_000;
 pub const FCC_WARM: i64 = 3_000_000;
 pub const FCC_HOT_TAPER: i64 = 2_200_000;
 pub const FCC_RESTRICT: i64 = 1_500_000;
 pub const FCC_TRICKLE: i64 = 2_000_000;
+
+// Parameter Closed-Loop Auto-Scaling all adapter power C-to-C PD/PPS
+pub const PD_CP_START_FCC: i64 = 2_800_000;
+pub const PD_CP_STEP_FCC: i64 = 300_000;
+pub const PD_CP_TRACK_MARGIN: i64 = 550_000;
+pub const PD_CP_HEADROOM_SAFE_UV: i64 = 1_650_000;
+pub const PD_CP_HEADROOM_MAX_UV: i64 = 1_850_000;
 
 // Safe limit ramp-up USB A-to-C (QC)
 pub const QC_MAX_ICL: i64 = 2_800_000;
