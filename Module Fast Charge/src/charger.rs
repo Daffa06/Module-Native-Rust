@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -9,10 +9,9 @@ const TYPEC_PORT: &str = "/sys/class/typec/port0";
 const CP_PSY: &str = "/sys/class/power_supply/bq2597x-standalone";
 
 static STALL_CNT: AtomicU32 = AtomicU32::new(0);
-static PD_CP_FCC: AtomicI64 = AtomicI64::new(PD_CP_START_FCC);
-static PD_CP_CEILING: AtomicI64 = AtomicI64::new(FCC_BOOST);
-static PD_CP_LOCKED: AtomicBool = AtomicBool::new(false);
-static PD_PLATEAU_CNT: AtomicU32 = AtomicU32::new(0);
+static GUARD_CNT: AtomicU32 = AtomicU32::new(0);
+static RESET_RETRIES: AtomicU32 = AtomicU32::new(0);
+static SESSION_FLOOR_LVL: AtomicI64 = AtomicI64::new(LVL_BOOST);
 
 pub enum ChargerMode {
     ChargePump,
@@ -41,10 +40,9 @@ pub struct Session {
 
 fn reset_dynamic_state() {
     STALL_CNT.store(0, Ordering::Relaxed);
-    PD_CP_FCC.store(PD_CP_START_FCC, Ordering::Relaxed);
-    PD_CP_CEILING.store(FCC_BOOST, Ordering::Relaxed);
-    PD_CP_LOCKED.store(false, Ordering::Relaxed);
-    PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
+    GUARD_CNT.store(0, Ordering::Relaxed);
+    RESET_RETRIES.store(0, Ordering::Relaxed);
+    SESSION_FLOOR_LVL.store(LVL_BOOST, Ordering::Relaxed);
 }
 
 fn is_charge_pump_active(v_usb: i64, i_max: i64) -> bool {
@@ -54,77 +52,10 @@ fn is_charge_pump_active(v_usb: i64, i_max: i64) -> bool {
     cp_en || buck_bypassed
 }
 
-fn calc_dynamic_pd_cp_fcc(thermal_fcc: i64, v_usb: i64, v_bat: i64, i_bat_ua: i64) -> i64 {
-    let mut cur_fcc = PD_CP_FCC.load(Ordering::Relaxed);
-    let ceiling = PD_CP_CEILING.load(Ordering::Relaxed);
-    let locked = PD_CP_LOCKED.load(Ordering::Relaxed);
-
-    let headroom_uv = v_usb - (v_bat * 2);
-    let target_max = thermal_fcc.min(ceiling);
-
-    if v_usb >= 9_300_000 && i_bat_ua < 300_000 {
-        return cur_fcc.min(thermal_fcc);
-    }
-
-    if (headroom_uv > PD_CP_HEADROOM_MAX_UV && i_bat_ua < 2_500_000) || v_usb >= 9_450_000 {
-        if !locked || cur_fcc > FCC_RESTRICT {
-            let backed_off = (cur_fcc - PD_CP_STEP_FCC).max(FCC_RESTRICT);
-            PD_CP_FCC.store(backed_off, Ordering::Relaxed);
-            PD_CP_CEILING.store(backed_off, Ordering::Relaxed);
-            PD_CP_LOCKED.store(true, Ordering::Relaxed);
-            PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
-            log_event(&format!(
-                "PD_CP Auto-Cap: VBUS={}mV (headroom={}mV, IBAT={}mA) -> kunci plafon {}mA",
-                v_usb / 1000,
-                headroom_uv / 1000,
-                i_bat_ua / 1000,
-                backed_off / 1000
-            ));
-            return backed_off.min(thermal_fcc);
-        }
-        return target_max;
-    }
-
-    if locked {
-        PD_CP_FCC.store(target_max, Ordering::Relaxed);
-        return target_max;
-    }
-
-    // Increase slowly if IBAT ramp up
-    if cur_fcc < target_max {
-        if i_bat_ua >= cur_fcc - PD_CP_TRACK_MARGIN
-            && headroom_uv <= PD_CP_HEADROOM_SAFE_UV
-            && v_usb < 9_350_000
-        {
-            PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
-            cur_fcc = (cur_fcc + PD_CP_STEP_FCC).min(target_max);
-            PD_CP_FCC.store(cur_fcc, Ordering::Relaxed);
-        } else if i_bat_ua >= 1_000_000 {
-            let cnt = PD_PLATEAU_CNT.fetch_add(1, Ordering::Relaxed) + 1;
-            if cnt >= 3 {
-                let cap = (i_bat_ua + 250_000).clamp(2_000_000, cur_fcc);
-                PD_CP_CEILING.store(cap, Ordering::Relaxed);
-                PD_CP_FCC.store(cap, Ordering::Relaxed);
-                PD_CP_LOCKED.store(true, Ordering::Relaxed);
-                PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
-                log_event(&format!(
-                    "PD_CP Auto-Cap: IBAT stabil di {}mA -> kunci plafon {}mA",
-                    i_bat_ua / 1000,
-                    cap / 1000
-                ));
-                return cap.min(thermal_fcc);
-            }
-        }
-    } else {
-        cur_fcc = target_max;
-        PD_CP_FCC.store(cur_fcc, Ordering::Relaxed);
-    }
-
-    cur_fcc.min(thermal_fcc)
-}
-
 pub fn detect_and_calibrate() -> Option<Session> {
     reset_dynamic_state();
+    apply_thermal_level(LVL_BOOST);
+
     thread::sleep(Duration::from_secs(4));
     if read_num(USB_PSY, "online") != 1 {
         return None;
@@ -136,6 +67,7 @@ pub fn detect_and_calibrate() -> Option<Session> {
     let v_usb = read_num(USB_PSY, "voltage_now");
     let i_max = read_num(USB_PSY, "current_max");
 
+    // 1. All adapter power USB-PD / PPS (C-to-C 18W–65W+ & Xiaomi 33W A-to-C)
     if typec_mode == "usb_power_delivery" {
         let icl = if i_max > 500_000 { i_max } else { 2_000_000 };
         log_event(&format!(
@@ -149,6 +81,7 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
+    // 2. Charge Pump 2:1 non-TypeC-PD
     if is_charge_pump_active(v_usb, i_max) {
         log_event(&format!(
             "Detected CP_TURBO (type={usb_type}, typec={typec_mode}) | VBUS={}mV | BuckICL={}mA",
@@ -161,10 +94,11 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
+    // 3. Adapter power USB A-to-C Quick Charge non-CP
     if qc_type >= 1 || v_usb >= 7_500_000 {
         let mut cur_icl = if i_max >= 1_000_000 { i_max } else { 1_500_000 };
 
-        let _ = apply_fcc(FCC_FAST);
+        apply_thermal_level(LVL_FAST);
         thread::sleep(Duration::from_secs(1));
 
         let v_base = read_num(USB_PSY, "voltage_now");
@@ -217,6 +151,7 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
+    // 4. Adapter power only 5V 
     if usb_type.contains("DCP") || i_max >= 1_200_000 {
         let icl = i_max.clamp(1_000_000, 2_000_000);
         let mode = ChargerMode::Dcp(usb_type);
@@ -232,6 +167,7 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
+    // 5. Port USB PC / Laptop
     let mode = ChargerMode::Pc(usb_type);
     log_event(&format!(
         "Detected {} - Pass-through | typec={typec_mode} | VBUS={}mV | IMAX={}mA",
@@ -253,112 +189,118 @@ pub fn update_charging(session: &Session, overheat_cnt: &mut u32) -> Option<Stri
     let temp = read_battery_temp();
     let soc = read_num(BAT_PSY, "capacity");
     let v_usb_raw = read_num(USB_PSY, "voltage_now");
-    let v_bat_raw = read_num(BAT_PSY, "voltage_now");
     let i_max_now = read_num(USB_PSY, "current_max");
     let i_bat_raw_ua = read_num(BAT_PSY, "current_now");
     let i_bat_raw_ma = i_bat_raw_ua / 1000;
 
     let v_usb = if v_usb_raw < 4_500_000 { 5_000_000 } else { v_usb_raw };
-    let v_bat = if v_bat_raw < 3_200_000 { 4_000_000 } else { v_bat_raw };
     let v_usb_mv = v_usb / 1000;
-    let v_bat_mv = v_bat / 1000;
 
-    // Watchdog Anti-Stall
-    if soc < 95 && v_usb >= 9_300_000 && i_bat_raw_ua < 300_000 {
+    // 1. VBUS Guard : prevent voltage PPS reach to zone stall 9.5V–9.95V
+    if soc < 95 && v_usb >= VBUS_GUARD_UV && i_bat_raw_ua >= 300_000 {
+        let gcnt = GUARD_CNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if gcnt >= 2 || v_usb >= 9_200_000 {
+            GUARD_CNT.store(0, Ordering::Relaxed);
+            let cur_floor = SESSION_FLOOR_LVL.load(Ordering::Relaxed);
+            if cur_floor < LVL_RESTRICT {
+                let next_floor = cur_floor + 1;
+                SESSION_FLOOR_LVL.store(next_floor, Ordering::Relaxed);
+                apply_thermal_level(next_floor);
+                log_event(&format!(
+                    "VBUS Guard: VBUS={v_usb_mv}mV (IBAT={i_bat_raw_ma}mA) -> naikkan batas aman ke Lvl={next_floor}"
+                ));
+            }
+        }
+    } else {
+        GUARD_CNT.store(0, Ordering::Relaxed);
+    }
+
+    // 2. Watchdog Anti-Stall
+    if soc < 95 && v_usb >= VBUS_STALL_UV && i_bat_raw_ua < 300_000 {
         let cnt = STALL_CNT.fetch_add(1, Ordering::Relaxed) + 1;
         if cnt >= 3 {
             STALL_CNT.store(0, Ordering::Relaxed);
-            let cur_ceil = PD_CP_CEILING.load(Ordering::Relaxed);
-            let safe_cap = (cur_ceil - 400_000).max(FCC_RESTRICT);
-            PD_CP_CEILING.store(safe_cap, Ordering::Relaxed);
-            PD_CP_FCC.store(safe_cap, Ordering::Relaxed);
-            PD_CP_LOCKED.store(true, Ordering::Relaxed);
+            let retries = RESET_RETRIES.fetch_add(1, Ordering::Relaxed);
+            let cur_floor = SESSION_FLOOR_LVL.load(Ordering::Relaxed);
+            let next_floor = (cur_floor + 1).min(LVL_RESTRICT);
+            SESSION_FLOOR_LVL.store(next_floor, Ordering::Relaxed);
 
-            let lvl = apply_fcc(safe_cap);
-            log_event(&format!(
-                "STALL DETECTED (VBUS={v_usb_mv}mV, IBAT={i_bat_raw_ma}mA)! Reset PPS via input_suspend -> cap {}mA (Lvl={lvl})",
-                safe_cap / 1000
-            ));
-            reset_pps_session();
-            return None;
+            if retries < 2 {
+                let method = reset_pps_session(next_floor);
+                log_event(&format!(
+                    "STALL DETECTED (VBUS={v_usb_mv}mV, IBAT={i_bat_raw_ma}mA)! Reset via {method} -> Lvl={next_floor}"
+                ));
+                return None;
+            } else if retries == 2 {
+                apply_thermal_level(next_floor);
+                log_event(&format!(
+                    "STALL persisten di VBUS={v_usb_mv}mV (butuh cabut-colok ulang). Lvl dikunci di {next_floor}"
+                ));
+            }
         }
     } else {
         STALL_CNT.store(0, Ordering::Relaxed);
     }
 
-    let (mut zone, mut thermal_fcc) = if temp >= TEMP_OVERHEAT {
+    // 3. Temp JEITA direct to charge_control_limit
+    let (mut zone, mut thermal_lvl) = if temp >= TEMP_OVERHEAT {
         if *overheat_cnt == 0 {
             log_event(&format!(
-                "OVERHEAT: Temp {temp}C! Cooldown ke {}mA sampai <={TEMP_RECOVER}C.",
-                FCC_RESTRICT / 1000
+                "OVERHEAT: Temp {temp}C! Cooldown ke Lvl={LVL_RESTRICT} sampai <={TEMP_RECOVER}C."
             ));
         }
         *overheat_cnt = 1;
-        ("OVERHEAT", FCC_RESTRICT)
+        ("OVERHEAT", LVL_RESTRICT)
     } else if *overheat_cnt > 0 {
         if temp <= TEMP_RECOVER {
             *overheat_cnt = 0;
             log_event(&format!(
                 "COOLDOWN selesai (Temp {temp}C), kembali ke kurva normal."
             ));
-            ("WARM", FCC_WARM)
+            ("WARM", LVL_WARM)
         } else {
-            ("COOLDOWN", FCC_RESTRICT)
+            ("COOLDOWN", LVL_RESTRICT)
         }
     } else if temp < TEMP_TOO_COLD {
-        ("TOO_COLD", FCC_RESTRICT)
+        ("TOO_COLD", LVL_RESTRICT)
     } else if temp <= TEMP_BOOST_MAX {
-        ("BOOST", FCC_BOOST)
+        ("BOOST", LVL_BOOST)
     } else if temp <= TEMP_FAST_MAX {
-        ("FAST", FCC_FAST)
+        ("FAST", LVL_FAST)
     } else if temp <= TEMP_BALANCED_MAX {
-        ("BALANCED", FCC_BALANCED)
+        ("BALANCED", LVL_BALANCED)
     } else if temp <= TEMP_WARM_MAX {
-        ("WARM", FCC_WARM)
+        ("WARM", LVL_WARM)
     } else {
-        ("HOT_TAPER", FCC_HOT_TAPER)
+        ("HOT_TAPER", LVL_HOT_TAPER)
     };
 
-    if soc >= SOC_SLOW_LIMIT && thermal_fcc > FCC_TRICKLE {
+    if soc >= SOC_SLOW_LIMIT && thermal_lvl < LVL_TRICKLE {
         zone = "TRICKLE";
-        thermal_fcc = FCC_TRICKLE;
+        thermal_lvl = LVL_TRICKLE;
     }
+
+    let floor_lvl = SESSION_FLOOR_LVL.load(Ordering::Relaxed);
+    let target_lvl = thermal_lvl.max(floor_lvl);
+    let applied_lvl = apply_thermal_level(target_lvl);
 
     let cp_now = matches!(session.mode, ChargerMode::ChargePump)
         || is_charge_pump_active(v_usb, i_max_now);
 
-    let (target_fcc, active_mode) = if cp_now {
+    let active_mode = if cp_now {
         match session.mode {
-            ChargerMode::Pd => (
-                calc_dynamic_pd_cp_fcc(thermal_fcc, v_usb, v_bat, i_bat_raw_ua),
-                "PD_CP".to_string(),
-            ),
-            _ => (thermal_fcc, "CP_TURBO".to_string()),
+            ChargerMode::Pd => "PD_CP".to_string(),
+            _ => "CP_TURBO".to_string(),
         }
     } else {
-        let eff_icl = match session.mode {
-            ChargerMode::Pd => {
-                if i_max_now > 500_000 {
-                    i_max_now
-                } else {
-                    session.locked_icl
-                }
-            }
-            _ => session.locked_icl,
-        };
-        let i_usb_ma = eff_icl / 1000;
-        let charger_cap_fcc = ((v_usb_mv * i_usb_ma * 88) / (v_bat_mv * 100)) * 1000;
-        (charger_cap_fcc.min(thermal_fcc), session.mode.label())
+        session.mode.label()
     };
-
-    let applied_lvl = apply_fcc(target_fcc);
 
     if matches!(session.mode, ChargerMode::Qc(_)) && !cp_now {
         write_node(USB_PSY, "current_max", session.locked_icl);
     }
 
     Some(format!(
-        "Mode={active_mode} | Zone={zone} | SOC={soc}% | Temp={temp}C | VBUS={v_usb_mv}mV | IBAT={i_bat_raw_ma}mA | SetFCC={}mA | Lvl={applied_lvl}",
-        target_fcc / 1000
+        "Mode={active_mode} | Zone={zone} | SOC={soc}% | Temp={temp}C | VBUS={v_usb_mv}mV | IBAT={i_bat_raw_ma}mA | Lvl={applied_lvl}"
     ))
 }
