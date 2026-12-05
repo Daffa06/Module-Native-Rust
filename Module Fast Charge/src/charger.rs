@@ -62,33 +62,39 @@ fn calc_dynamic_pd_cp_fcc(thermal_fcc: i64, v_usb: i64, v_bat: i64, i_bat_ua: i6
     let headroom_uv = v_usb - (v_bat * 2);
     let target_max = thermal_fcc.min(ceiling);
 
-    // 1. if voltage PPS not reach max 2*VBAT -> fallback 1 step and lock
-    if headroom_uv > PD_CP_HEADROOM_MAX_UV || v_usb >= 9_500_000 {
-        let backed_off = (cur_fcc - PD_CP_STEP_FCC).max(FCC_RESTRICT);
-        PD_CP_FCC.store(backed_off, Ordering::Relaxed);
-        PD_CP_CEILING.store(backed_off, Ordering::Relaxed);
-        PD_CP_LOCKED.store(true, Ordering::Relaxed);
-        PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
-        log_event(&format!(
-            "PD_CP Auto-Cap: VBUS={}mV (headroom={}mV) -> kunci plafon {}mA",
-            v_usb / 1000,
-            headroom_uv / 1000,
-            backed_off / 1000
-        ));
-        return backed_off.min(thermal_fcc);
+    if v_usb >= 9_300_000 && i_bat_ua < 300_000 {
+        return cur_fcc.min(thermal_fcc);
     }
 
-    // 2. if platform adapter is settle, just follow temp/SOC
+    if (headroom_uv > PD_CP_HEADROOM_MAX_UV && i_bat_ua < 2_500_000) || v_usb >= 9_450_000 {
+        if !locked || cur_fcc > FCC_RESTRICT {
+            let backed_off = (cur_fcc - PD_CP_STEP_FCC).max(FCC_RESTRICT);
+            PD_CP_FCC.store(backed_off, Ordering::Relaxed);
+            PD_CP_CEILING.store(backed_off, Ordering::Relaxed);
+            PD_CP_LOCKED.store(true, Ordering::Relaxed);
+            PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
+            log_event(&format!(
+                "PD_CP Auto-Cap: VBUS={}mV (headroom={}mV, IBAT={}mA) -> kunci plafon {}mA",
+                v_usb / 1000,
+                headroom_uv / 1000,
+                i_bat_ua / 1000,
+                backed_off / 1000
+            ));
+            return backed_off.min(thermal_fcc);
+        }
+        return target_max;
+    }
+
     if locked {
         PD_CP_FCC.store(target_max, Ordering::Relaxed);
         return target_max;
     }
 
-    // 3. findway dynamic platform adapter
+    // Increase slowly if IBAT ramp up
     if cur_fcc < target_max {
         if i_bat_ua >= cur_fcc - PD_CP_TRACK_MARGIN
             && headroom_uv <= PD_CP_HEADROOM_SAFE_UV
-            && v_usb < 9_300_000
+            && v_usb < 9_350_000
         {
             PD_PLATEAU_CNT.store(0, Ordering::Relaxed);
             cur_fcc = (cur_fcc + PD_CP_STEP_FCC).min(target_max);
@@ -130,7 +136,6 @@ pub fn detect_and_calibrate() -> Option<Session> {
     let v_usb = read_num(USB_PSY, "voltage_now");
     let i_max = read_num(USB_PSY, "current_max");
 
-    // 1. All adapter power C-to-C PD / PPS (18W, 20W, 25W, 33W, 45W, 65W+)
     if typec_mode == "usb_power_delivery" {
         let icl = if i_max > 500_000 { i_max } else { 2_000_000 };
         log_event(&format!(
@@ -144,7 +149,6 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
-    // 2. Charge Pump 2:1 for adapter power A-to-C (Xiaomi 33W Mi Turbo)
     if is_charge_pump_active(v_usb, i_max) {
         log_event(&format!(
             "Detected CP_TURBO (type={usb_type}, typec={typec_mode}) | VBUS={}mV | BuckICL={}mA",
@@ -157,11 +161,10 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
-    // 3. Adapter power A-to-C Quick Charge non-CP
     if qc_type >= 1 || v_usb >= 7_500_000 {
         let mut cur_icl = if i_max >= 1_000_000 { i_max } else { 1_500_000 };
 
-        apply_fcc(FCC_FAST);
+        let _ = apply_fcc(FCC_FAST);
         thread::sleep(Duration::from_secs(1));
 
         let v_base = read_num(USB_PSY, "voltage_now");
@@ -214,7 +217,6 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
-    // 4. Adapter power 5V only
     if usb_type.contains("DCP") || i_max >= 1_200_000 {
         let icl = i_max.clamp(1_000_000, 2_000_000);
         let mode = ChargerMode::Dcp(usb_type);
@@ -230,7 +232,6 @@ pub fn detect_and_calibrate() -> Option<Session> {
         });
     }
 
-    // 5. Port USB PC / Laptop
     let mode = ChargerMode::Pc(usb_type);
     log_event(&format!(
         "Detected {} - Pass-through | typec={typec_mode} | VBUS={}mV | IMAX={}mA",
@@ -267,22 +268,18 @@ pub fn update_charging(session: &Session, overheat_cnt: &mut u32) -> Option<Stri
         let cnt = STALL_CNT.fetch_add(1, Ordering::Relaxed) + 1;
         if cnt >= 3 {
             STALL_CNT.store(0, Ordering::Relaxed);
-            let safe_cap = (PD_CP_FCC.load(Ordering::Relaxed) - 500_000).max(2_000_000);
+            let cur_ceil = PD_CP_CEILING.load(Ordering::Relaxed);
+            let safe_cap = (cur_ceil - 400_000).max(FCC_RESTRICT);
             PD_CP_CEILING.store(safe_cap, Ordering::Relaxed);
             PD_CP_FCC.store(safe_cap, Ordering::Relaxed);
             PD_CP_LOCKED.store(true, Ordering::Relaxed);
 
+            let lvl = apply_fcc(safe_cap);
             log_event(&format!(
-                "STALL DETECTED (VBUS={v_usb_mv}mV, IBAT={i_bat_raw_ma}mA)! Reset CP & kunci plafon {}mA",
+                "STALL DETECTED (VBUS={v_usb_mv}mV, IBAT={i_bat_raw_ma}mA)! Reset PPS via input_suspend -> cap {}mA (Lvl={lvl})",
                 safe_cap / 1000
             ));
-            apply_fcc(2_000_000);
-            write_node(CP_PSY, "charging_enabled", 0);
-            write_node(CP_PSY, "battery_charging_enabled", 0);
-            write_node(USB_PSY, "current_max", 2_000_000);
-            thread::sleep(Duration::from_secs(2));
-            write_node(CP_PSY, "charging_enabled", 1);
-            write_node(CP_PSY, "battery_charging_enabled", 1);
+            reset_pps_session();
             return None;
         }
     } else {
@@ -354,14 +351,14 @@ pub fn update_charging(session: &Session, overheat_cnt: &mut u32) -> Option<Stri
         (charger_cap_fcc.min(thermal_fcc), session.mode.label())
     };
 
-    apply_fcc(target_fcc);
+    let applied_lvl = apply_fcc(target_fcc);
 
     if matches!(session.mode, ChargerMode::Qc(_)) && !cp_now {
         write_node(USB_PSY, "current_max", session.locked_icl);
     }
 
     Some(format!(
-        "Mode={active_mode} | Zone={zone} | SOC={soc}% | Temp={temp}C | VBUS={v_usb_mv}mV | IBAT={i_bat_raw_ma}mA | SetFCC={}mA",
+        "Mode={active_mode} | Zone={zone} | SOC={soc}% | Temp={temp}C | VBUS={v_usb_mv}mV | IBAT={i_bat_raw_ma}mA | SetFCC={}mA | Lvl={applied_lvl}",
         target_fcc / 1000
     ))
 }

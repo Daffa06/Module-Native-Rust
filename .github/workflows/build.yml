@@ -140,7 +140,7 @@ jobs:
           tag_name: ${{ env.TAG_NAME }}
           name: "${{ env.MOD_NAME }} (v${{ env.MOD_VER }} #${{ github.run_number }})"
           body: |
-            Automated ARM64 native Rust build untuk **${{ matrix.dir }}** (`${{ env.SHORT_SHA }}`).
+            Automated ARM64 native Rust build for **${{ matrix.dir }}** (`${{ env.SHORT_SHA }}`).
 
             **Update Last Commit:**
             ${{ env.COMMIT_MSG }}

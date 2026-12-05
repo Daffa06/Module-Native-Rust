@@ -1,7 +1,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::*;
 
@@ -47,10 +48,54 @@ pub fn disable_stock_limiters() {
     }
 }
 
-pub fn apply_fcc(target_fcc: i64) {
-    write_node(BAT_PSY, "system_temp_level", 0);
+pub fn apply_fcc(target_fcc: i64) -> i64 {
+    let max_lvl = [
+        read_num(BAT_PSY, "charge_control_limit_max"),
+        read_num(BAT_PSY, "system_temp_level_max"),
+    ]
+    .into_iter()
+    .find(|&v| v > 1)
+    .unwrap_or(0);
+
+    let mut applied_lvl = 0;
+    if max_lvl > 1 {
+        let safe_max_lvl = ((max_lvl * 65) / 100).max(1);
+        let span = (FCC_BOOST - FCC_RESTRICT).max(1);
+        let clamped = target_fcc.clamp(FCC_RESTRICT, FCC_BOOST);
+        applied_lvl = ((FCC_BOOST - clamped) * safe_max_lvl) / span;
+
+        write_node(BAT_PSY, "charge_control_limit", applied_lvl);
+        write_node(BAT_PSY, "system_temp_level", applied_lvl);
+    }
+
     for node in FCC_NODES {
         write_path(node, target_fcc);
+    }
+    applied_lvl
+}
+
+pub fn reset_pps_session() {
+    for path in [
+        "/sys/class/power_supply/battery/input_suspend",
+        "/sys/class/qcom-battery/input_suspend",
+        "/sys/class/power_supply/usb/input_suspend",
+    ] {
+        if Path::new(path).exists() {
+            write_path(path, 1);
+            thread::sleep(Duration::from_secs(3));
+            write_path(path, 0);
+            thread::sleep(Duration::from_secs(2));
+            return;
+        }
+    }
+
+    let max_lvl = read_num(BAT_PSY, "charge_control_limit_max");
+    if max_lvl > 0 {
+        let resume_lvl = ((max_lvl * 50) / 100).max(1);
+        write_node(BAT_PSY, "charge_control_limit", max_lvl);
+        thread::sleep(Duration::from_secs(4));
+        write_node(BAT_PSY, "charge_control_limit", resume_lvl);
+        thread::sleep(Duration::from_secs(2));
     }
 }
 
